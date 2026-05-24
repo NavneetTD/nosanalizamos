@@ -1,0 +1,568 @@
+---
+title: "NosAnalizamos"
+author: "Análisis del grupo"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    number_sections: true
+    theme: flatly
+  pdf_document:
+    toc: true
+    number_sections: true
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE)
+```
+
+# Instalación y carga de librerías
+
+```{r librerias}
+# Instalamos pacman si no está disponible
+if (!requireNamespace("pacman", quietly = TRUE)) {
+  tryCatch(
+    install.packages("pacman"),
+    error = function(e) {
+      # Si pacman no puede instalarse, instalamos los paquetes manualmente
+      pkgs_needed <- c("tidyverse","GGally","knitr","kableExtra","reshape2","lubridate")
+      installed   <- rownames(installed.packages())
+      to_install  <- pkgs_needed[!pkgs_needed %in% installed]
+      if (length(to_install) > 0) install.packages(to_install)
+    }
+  )
+}
+
+# Cargamos con pacman::p_load si está disponible, o con library en caso contrario
+if (requireNamespace("pacman", quietly = TRUE)) {
+  pacman::p_load(tidyverse, GGally, knitr, kableExtra, reshape2, lubridate)
+} else {
+  lapply(c("tidyverse","GGally","knitr","kableExtra","reshape2","lubridate"), library,
+         character.only = TRUE)
+}
+```
+
+# Carga de datos
+
+Los datos empiezan en la fila 25. Se seleccionan automáticamente las filas con datos reales (se elimina la fila de ejemplo y las filas vacías).
+
+```{r carga_datos}
+# Fichero de datos — cambiar aquí para usar 2022 o 2026
+fichero <- "data/NosAutoanalizamos2022.tsv"
+# fichero <- "data/NosAutoanalizamos2026.tsv"  # Descomentar para 2026
+
+# Para 2022 la cabecera está en la fila 26 (skip=25), para 2026 en la 29
+# Detectamos el año del fichero para ajustar el número de filas a saltar
+anyo <- ifelse(grepl("2022", fichero), 2022, 2026)
+skip_rows <- ifelse(anyo == 2022, 25, 28)
+
+datos_raw <- read.delim(
+  fichero,
+  header       = TRUE,
+  sep          = "\t",
+  skip         = skip_rows,
+  encoding = "UTF-8",
+  stringsAsFactors = FALSE,
+  check.names  = FALSE
+)
+
+# Para 2022 la primera columna no tiene nombre (es "Registro Ejemplo" o vacía)
+# Renombramos si hace falta
+if (anyo == 2022) {
+  names(datos_raw)[1] <- "RowLabel"
+}
+
+# Selección automática de filas con datos:
+# - Eliminar fila de ejemplo (Id == "martsobm" la eliminamos después)
+# - Eliminar filas donde el Id está vacío
+datos <- datos_raw %>%
+  filter(!is.na(Id) & Id != "" & Id != "martsobm") %>%
+  select(-any_of(c("RowLabel")))          # quitar columna auxiliar si existe
+
+# Para 2026 puede haber columnas extra vacías al final — las eliminamos
+datos <- datos %>%
+  select(where(~ !all(is.na(.) | trimws(as.character(.)) == "")))
+
+cat("Dimensiones del data frame:", nrow(datos), "filas x", ncol(datos), "columnas\n")
+cat("Usuarios cargados:", paste(datos$Id, collapse = ", "), "\n")
+```
+
+# Eliminación de martsobm
+
+```{r eliminar_martsobm}
+datos <- datos %>% filter(Id != "martsobm")
+cat("Filas tras eliminar martsobm:", nrow(datos), "\n")
+```
+
+# Columnas de calificaciones: limpieza y conversión numérica
+
+Las asignaturas son: ALG, ANM, FP, DCS, MD.  
+- Separador decimal: se sustituye la coma por punto.  
+- NC → 3  
+- NP / NA textual / vacío → NA numérico  
+- Cualquier otro valor no reconocible → NA
+
+```{r calificaciones}
+asignaturas <- c("ALG", "ANM", "FP", "DCS", "MD")
+
+# Función de limpieza
+limpiar_nota <- function(x) {
+  x <- trimws(x)
+  x <- gsub(",", ".", x)          # coma → punto decimal
+  x[x == "NC"] <- "3"            # NC → 3
+  x[x %in% c("NP", "NA", "")]  <- NA  # NP y NA textual → NA
+  # Si queda algo que no sea número válido → NA
+  suppressWarnings({
+    num <- as.numeric(x)
+  })
+  num
+}
+
+datos[asignaturas] <- lapply(datos[asignaturas], limpiar_nota)
+
+# Guardamos el data frame de notas para exportar
+Notas <- datos[, c("Id", asignaturas)]
+
+cat("Resumen de notas tras limpieza:\n")
+summary(datos[asignaturas])
+```
+
+# Tabla de estadísticos de calificaciones
+
+```{r tabla_estadisticos}
+estadisticos <- datos %>%
+  select(all_of(asignaturas)) %>%
+  pivot_longer(everything(), names_to = "Asignatura", values_to = "Nota") %>%
+  group_by(Asignatura) %>%
+  summarise(
+    Minimo    = round(min(Nota,  na.rm = TRUE), 2),
+    P25       = round(quantile(Nota, 0.25, na.rm = TRUE), 2),
+    Mediana   = round(median(Nota, na.rm = TRUE), 2),
+    Media     = round(mean(Nota,   na.rm = TRUE), 2),
+    Desv.Tip  = round(sd(Nota,     na.rm = TRUE), 2),
+    P75       = round(quantile(Nota, 0.75, na.rm = TRUE), 2),
+    Maximo    = round(max(Nota,  na.rm = TRUE), 2),
+    .groups   = "drop"
+  )
+
+kable(estadisticos, caption = "Estadísticos de calificaciones por asignatura") %>%
+  kable_styling(bootstrap_options = c("striped", "hover", "condensed"))
+```
+
+# GGpairs: relaciones entre calificaciones
+
+```{r ggpairs, fig.width=10, fig.height=8}
+ggpairs(
+  datos[asignaturas],
+  title = "Relaciones entre calificaciones",
+  upper = list(continuous = wrap("cor", size = 3)),
+  lower = list(continuous = wrap("points", alpha = 0.5, size = 1)),
+  diag  = list(continuous = wrap("densityDiag"))
+)
+```
+
+# Matrices de correlación y covarianza
+
+```{r correlacion}
+notas_completas <- datos %>% select(all_of(asignaturas))
+
+cat("=== Correlación de Pearson ===\n")
+cor_pearson <- cor(notas_completas, use = "pairwise.complete.obs", method = "pearson")
+print(round(cor_pearson, 3))
+
+cat("\n=== Correlación de Spearman ===\n")
+cor_spearman <- cor(notas_completas, use = "pairwise.complete.obs", method = "spearman")
+print(round(cor_spearman, 3))
+
+cat("\n=== Covarianza ===\n")
+cov_mat <- cov(notas_completas, use = "pairwise.complete.obs")
+print(round(cov_mat, 3))
+
+# Par con correlación más alta (Pearson)
+cor_df_p <- as.data.frame(as.table(cor_pearson)) %>%
+  filter(Var1 != Var2) %>%
+  mutate(Freq = abs(Freq)) %>%
+  arrange(desc(Freq))
+cat("\nPar con correlación Pearson más alta:",
+    as.character(cor_df_p$Var1[1]), "-", as.character(cor_df_p$Var2[1]),
+    "(r =", round(cor_df_p$Freq[1], 3), ")\n")
+
+cor_df_s <- as.data.frame(as.table(cor_spearman)) %>%
+  filter(Var1 != Var2) %>%
+  mutate(Freq = abs(Freq)) %>%
+  arrange(desc(Freq))
+cat("Par con correlación Spearman más alta:",
+    as.character(cor_df_s$Var1[1]), "-", as.character(cor_df_s$Var2[1]),
+    "(rho =", round(cor_df_s$Freq[1], 3), ")\n")
+```
+
+# Boxplots de calificaciones
+
+```{r boxplot_notas, fig.width=9, fig.height=5}
+datos_long <- datos %>%
+  select(all_of(asignaturas)) %>%
+  pivot_longer(everything(), names_to = "Asignatura", values_to = "Nota")
+
+ggplot(datos_long, aes(x = Asignatura, y = Nota, fill = Asignatura)) +
+  geom_boxplot(alpha = 0.7, outlier.colour = "red", outlier.shape = 16) +
+  labs(title = "Calificaciones por asignatura", x = "Asignatura", y = "Nota") +
+  theme_minimal() +
+  theme(legend.position = "none")
+```
+
+# Boxplot por asignatura y sexo
+
+```{r boxplot_sexo, fig.width=10, fig.height=5}
+# Añadimos la variable sexo (Sex) al long
+datos_long_sex <- datos %>%
+  select(Id, Sex, all_of(asignaturas)) %>%
+  pivot_longer(cols = all_of(asignaturas), names_to = "Asignatura", values_to = "Nota")
+
+ggplot(datos_long_sex, aes(x = Asignatura, y = Nota, fill = Sex)) +
+  geom_boxplot(alpha = 0.7, outlier.colour = "red", outlier.shape = 16,
+               position = position_dodge(0.8)) +
+  labs(title = "Calificaciones por asignatura y sexo",
+       x = "Asignatura", y = "Nota", fill = "Sexo") +
+  theme_minimal()
+```
+
+# Alumnos con calificaciones en todas las asignaturas
+
+```{r alumnos_completos, fig.width=12, fig.height=6}
+datos_completos <- datos %>%
+  filter(complete.cases(select(., all_of(asignaturas))))
+
+cat("Alumnos con notas en todas las asignaturas:", nrow(datos_completos), "\n")
+cat("Usuarios:", paste(datos_completos$Id, collapse = ", "), "\n")
+
+datos_completos_long <- datos_completos %>%
+  select(Id, all_of(asignaturas)) %>%
+  pivot_longer(cols = all_of(asignaturas), names_to = "Asignatura", values_to = "Nota")
+
+ggplot(datos_completos_long, aes(x = Id, y = Nota, color = Asignatura, group = Asignatura)) +
+  geom_line(linewidth = 0.8) +
+  geom_point(size = 2.5) +
+  labs(title = "Calificaciones de alumnos con notas en todas las asignaturas",
+       x = "Alumno", y = "Nota", color = "Asignatura") +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 90, hjust = 1, vjust = 0.5))
+```
+
+---
+
+# Análisis con datos 2026
+
+Para usar los datos de 2026, cambia la variable `fichero` al inicio del documento a `"data/NosAutoanalizamos2026.tsv"` y vuelve a ejecutar (re-knit). A continuación se presentan los análisis específicos solicitados para el curso 2026.
+
+```{r cargar_2026, include=FALSE}
+# Cargamos siempre el fichero 2026 para las preguntas específicas
+datos2026_raw <- read.delim(
+  "data/NosAutoanalizamos2026.tsv",
+  header       = TRUE,
+  sep          = "\t",
+  skip         = 28,
+  encoding     = "UTF-8",
+  stringsAsFactors = FALSE,
+  check.names  = FALSE
+)
+
+# Renombrar columnas vacías para evitar problemas con dplyr
+empty_cols <- which(names(datos2026_raw) == "")
+if (length(empty_cols) > 0)
+  names(datos2026_raw)[empty_cols] <- paste0("V_extra", seq_along(empty_cols))
+
+datos2026 <- datos2026_raw %>%
+  filter(!is.na(Id) & Id != "" & Id != "martsobm") %>%
+  select(where(~ !all(is.na(.) | trimws(as.character(.)) == "")))
+
+# Limpiar notas
+datos2026[asignaturas] <- lapply(datos2026[asignaturas], limpiar_nota)
+
+# Limpiar columnas numéricas clave
+limpiar_num <- function(x) {
+  x <- trimws(as.character(x))
+  x <- gsub(",", ".", x)
+  suppressWarnings(as.numeric(x))
+}
+datos2026$Wr.Hnd  <- limpiar_num(datos2026$Wr.Hnd)
+datos2026$Height  <- limpiar_num(datos2026$Height)
+datos2026$Pulse   <- limpiar_num(datos2026$Pulse)
+datos2026$Age     <- limpiar_num(datos2026$Age)
+datos2026$HSt     <- limpiar_num(datos2026$HSt)
+datos2026$Hwork   <- limpiar_num(datos2026$Hwork)
+
+# Corrección de Sex: sólo M y F son válidos
+datos2026 <- datos2026 %>%
+  mutate(Sex = case_when(
+    Sex %in% c("M", "Masculino", "masculino", "m") ~ "M",
+    Sex %in% c("F", "Femenino",  "femenino",  "f") ~ "F",
+    TRUE ~ NA_character_
+  ))
+
+# Corrección de NW.Hnd: Derecha / Izquierda
+datos2026 <- datos2026 %>%
+  mutate(NW.Hnd = case_when(
+    grepl("^[Dd]er", NW.Hnd)  ~ "Derecha",
+    grepl("^[Ii]zq", NW.Hnd)  ~ "Izquierda",
+    TRUE ~ NA_character_
+  ))
+
+# FechaNac: parsear fecha
+datos2026 <- datos2026 %>%
+  mutate(FechaNac = dmy(`FechaNac(DD-MM-YYY)`))
+```
+
+## Alumno más joven a fecha 01/02/2026
+
+```{r mas_joven}
+fecha_ref <- as.Date("2026-02-01")
+
+datos2026 <- datos2026 %>%
+  mutate(Edad_exacta = as.numeric(difftime(fecha_ref, FechaNac, units = "days")) / 365.25)
+
+mas_joven <- datos2026 %>%
+  filter(!is.na(Edad_exacta)) %>%
+  slice_max(Edad_exacta, n = 1, with_ties = FALSE) %>%
+  # El más joven tiene la menor edad
+  slice_min(Edad_exacta, n = 1, with_ties = FALSE)
+
+# Corrección: slice_max da el mayor, necesitamos el mínimo
+mas_joven <- datos2026 %>%
+  filter(!is.na(Edad_exacta)) %>%
+  arrange(Edad_exacta) %>%
+  slice(1)
+
+cat("Alumno más joven:", mas_joven$Id,
+    "| Fecha nacimiento:", as.character(mas_joven$FechaNac),
+    "| Edad exacta:", round(mas_joven$Edad_exacta, 4), "años\n")
+```
+
+## Alumnos que simultanean trabajo y estudios
+
+```{r trabajo_estudios}
+trabajadores <- datos2026 %>%
+  filter(!is.na(Hwork) & Hwork > 0)
+
+cat("Alumnos que simultanean trabajo y estudios:", nrow(trabajadores), "\n")
+cat("Usuarios:", paste(trabajadores$Id, collapse = ", "), "\n")
+```
+
+## ¿Hay más hombres o más mujeres fumadoras?
+
+```{r fumadores_sexo}
+fumadores <- datos2026 %>%
+  filter(tolower(trimws(Smoke)) == "si")
+
+tabla_fum <- fumadores %>%
+  count(Sex, name = "N_fumadores")
+
+print(tabla_fum)
+
+if (nrow(tabla_fum) == 0) {
+  cat("No hay fumadores en el conjunto de datos 2026.\n")
+} else {
+  mayor <- tabla_fum %>% slice_max(N_fumadores, n = 1)
+  cat("Grupo con más fumadores:", mayor$Sex, "(", mayor$N_fumadores, ")\n")
+}
+```
+
+## Media y varianza de Wr.Hnd según sexo
+
+```{r wrhnd_sexo}
+stats_wrhnd <- datos2026 %>%
+  filter(!is.na(Sex), !is.na(Wr.Hnd)) %>%
+  group_by(Sex) %>%
+  summarise(
+    Media    = round(mean(Wr.Hnd),   3),
+    Varianza = round(var(Wr.Hnd),    3),
+    N        = n(),
+    .groups  = "drop"
+  )
+
+kable(stats_wrhnd, caption = "Media y varianza de Wr.Hnd por sexo") %>%
+  kable_styling(bootstrap_options = c("striped", "hover"))
+```
+
+## Relación entre sexo y mano con la que se escribe (NW.Hnd)
+
+Se aplica un test Chi-cuadrado de independencia.
+
+```{r sexo_nwhnd}
+tabla_contingencia <- table(datos2026$Sex, datos2026$NW.Hnd)
+cat("Tabla de contingencia Sex × NW.Hnd:\n")
+print(tabla_contingencia)
+
+test_chi <- chisq.test(tabla_contingencia, simulate.p.value = TRUE)
+print(test_chi)
+
+if (test_chi$p.value < 0.05) {
+  cat("\nConclusión: Con p-valor =", round(test_chi$p.value, 4),
+      "< 0.05, se rechaza la hipótesis de independencia.",
+      "Existe una relación estadísticamente significativa entre sexo y mano dominante.\n")
+} else {
+  cat("\nConclusión: Con p-valor =", round(test_chi$p.value, 4),
+      "> 0.05, NO se rechaza la hipótesis de independencia.",
+      "No hay evidencia suficiente de relación entre sexo y mano dominante.\n")
+}
+```
+
+## Relación lineal entre altura y Wr.Hnd
+
+```{r altura_wrhnd}
+df_hh <- datos2026 %>% filter(!is.na(Height), !is.na(Wr.Hnd))
+
+modelo_lm <- lm(Wr.Hnd ~ Height, data = df_hh)
+print(summary(modelo_lm))
+
+cor_hw <- cor(df_hh$Height, df_hh$Wr.Hnd, use = "complete.obs")
+cat("Correlación de Pearson Height - Wr.Hnd:", round(cor_hw, 4), "\n")
+
+ggplot(df_hh, aes(x = Height, y = Wr.Hnd)) +
+  geom_point(alpha = 0.7, color = "steelblue", size = 2.5) +
+  geom_smooth(method = "lm", se = TRUE, color = "firebrick") +
+  labs(title = "Relación lineal entre Altura y Wr.Hnd",
+       x = "Altura (cm)", y = "Wr.Hnd (cm)") +
+  theme_minimal()
+
+r2 <- summary(modelo_lm)$r.squared
+pval <- summary(modelo_lm)$coefficients[2, 4]
+cat("\nR² =", round(r2, 4), "| p-valor del coeficiente de Height:", round(pval, 4), "\n")
+if (pval < 0.05 & r2 > 0.1) {
+  cat("Conclusión: Existe una relación lineal significativa y relevante entre Height y Wr.Hnd.\n")
+} else if (pval < 0.05) {
+  cat("Conclusión: Existe una relación lineal estadísticamente significativa aunque débil (R² bajo).\n")
+} else {
+  cat("Conclusión: No existe evidencia de una relación lineal significativa entre Height y Wr.Hnd.\n")
+}
+```
+
+## Identificador de Hampel: outliers en Height
+
+El identificador de Hampel detecta como outlier todo valor que diste más de `k * MAD` de la mediana (habitualmente k = 3).
+
+```{r hampel_height}
+hampel_outliers <- function(x, k = 3) {
+  x_clean <- x[!is.na(x)]
+  med <- median(x_clean)
+  mad_val <- mad(x_clean, constant = 1.4826)
+  lower <- med - k * mad_val
+  upper <- med + k * mad_val
+  list(lower = lower, upper = upper,
+       outliers = x[!is.na(x) & (x < lower | x > upper)])
+}
+
+height_vals <- datos2026$Height
+res_hampel <- hampel_outliers(height_vals)
+
+cat("Mediana Height:", median(height_vals, na.rm = TRUE), "\n")
+cat("MAD (escalado):", mad(height_vals, na.rm = TRUE), "\n")
+cat("Límite inferior Hampel:", round(res_hampel$lower, 2), "\n")
+cat("Límite superior Hampel:", round(res_hampel$upper, 2), "\n")
+
+if (length(res_hampel$outliers) > 0) {
+  cat("Outliers detectados por Hampel en Height:", res_hampel$outliers, "\n")
+  outlier_ids <- datos2026 %>%
+    filter(!is.na(Height) & (Height < res_hampel$lower | Height > res_hampel$upper)) %>%
+    select(Id, Height)
+  print(outlier_ids)
+} else {
+  cat("No se detectan outliers en Height con el identificador de Hampel (k=3).\n")
+}
+```
+
+## Imputación de FP con la media
+
+```{r imputacion_fp_media}
+media_fp <- mean(datos2026$FP, na.rm = TRUE)
+cat("Valor medio de FP (para imputación generalizada):", round(media_fp, 4), "\n")
+cat("Número de NAs en FP:", sum(is.na(datos2026$FP)), "\n")
+```
+
+## PulseCat e imputación de FP por casos similares
+
+```{r pulsecat}
+datos2026 <- datos2026 %>%
+  mutate(PulseCat = case_when(
+    is.na(Pulse) ~ NA_character_,
+    Pulse >= 65  ~ "PulseH",
+    Pulse < 65   ~ "PulseL"
+  ))
+
+cat("Distribución de PulseCat:\n")
+print(table(datos2026$PulseCat, useNA = "ifany"))
+
+# Media de FP por PulseCat (imputación por casos similares)
+medias_fp_cat <- datos2026 %>%
+  filter(!is.na(FP)) %>%
+  group_by(PulseCat) %>%
+  summarise(
+    Media_FP = round(mean(FP, na.rm = TRUE), 4),
+    N        = n(),
+    .groups  = "drop"
+  )
+
+kable(medias_fp_cat,
+      caption = "Media de FP por PulseCat (valor a imputar según casos similares)") %>%
+  kable_styling(bootstrap_options = c("striped", "hover"))
+
+cat("\nPara alumnos con PulseH, imputar FP con:",
+    medias_fp_cat %>% filter(PulseCat == "PulseH") %>% pull(Media_FP), "\n")
+cat("Para alumnos con PulseL, imputar FP con:",
+    medias_fp_cat %>% filter(PulseCat == "PulseL") %>% pull(Media_FP), "\n")
+```
+
+## Relación entre ritmo cardíaco (Pulse) y calificaciones en ALG
+
+Se evalúa la afirmación: *"El ritmo cardíaco está ligado con la cantidad de sangre que llega al cerebro, por tanto existirá una relación lineal directa esta esta variable y las calificaciones obtenidas en ALG"*.
+
+```{r pulse_alg}
+df_pa <- datos2026 %>% filter(!is.na(Pulse), !is.na(ALG))
+
+cat("N de observaciones con Pulse y ALG no NA:", nrow(df_pa), "\n")
+
+cor_pa_p <- cor(df_pa$Pulse, df_pa$ALG, method = "pearson")
+cor_pa_s <- cor(df_pa$Pulse, df_pa$ALG, method = "spearman")
+cat("Correlación Pearson  Pulse-ALG:", round(cor_pa_p, 4), "\n")
+cat("Correlación Spearman Pulse-ALG:", round(cor_pa_s, 4), "\n")
+
+modelo_pa <- lm(ALG ~ Pulse, data = df_pa)
+print(summary(modelo_pa))
+
+pval_pa <- summary(modelo_pa)$coefficients[2, 4]
+r2_pa   <- summary(modelo_pa)$r.squared
+
+ggplot(df_pa, aes(x = Pulse, y = ALG)) +
+  geom_point(alpha = 0.7, color = "steelblue", size = 2.5) +
+  geom_smooth(method = "lm", se = TRUE, color = "firebrick") +
+  labs(title = "Relación entre Pulse y calificación en ALG",
+       x = "Ritmo cardíaco (lpm)", y = "Nota ALG") +
+  theme_minimal()
+
+cat("\n=== Conclusión como científico de datos ===\n")
+cat("El argumento de que el ritmo cardíaco está ligado a la irrigación cerebral\n")
+cat("puede tener cierta base fisiológica, pero correlación ≠ causalidad.\n")
+cat("Pearson r =", round(cor_pa_p, 4),
+    "| R² =", round(r2_pa, 4),
+    "| p-valor (Pulse) =", round(pval_pa, 4), "\n\n")
+
+if (abs(cor_pa_p) < 0.2 | pval_pa >= 0.05) {
+  cat("Con nuestros datos la correlación es muy débil y/o no significativa.\n")
+  cat("No podemos afirmar la relación lineal directa entre Pulse y ALG.\n")
+  cat("La afirmación parte de un razonamiento causal no demostrado y,\n")
+  cat("en nuestros datos, tampoco se observa evidencia estadística.\n")
+  cat("Posibles confusores: estrés pre-examen, condición física, etc.\n")
+} else {
+  cat("Existe cierta asociación, aunque se debe interpretar con cautela:\n")
+  cat("la asociación estadística no implica causalidad.\n")
+}
+```
+
+# Exportar Notas.Rdata
+
+```{r exportar_notas}
+save(Notas, file = "Notas.Rdata")
+cat("Fichero Notas.Rdata guardado correctamente.\n")
+cat("Dimensiones:", nrow(Notas), "x", ncol(Notas), "\n")
+print(head(Notas))
+```
